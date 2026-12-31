@@ -1,0 +1,206 @@
+diff --git a/.github/workflows/deploy.yml b/.github/workflows/deploy.yml
+new file mode 100644
+--- /dev/null
++++ b/.github/workflows/deploy.yml
+@@ -0,0 +1,12 @@
++name: Deploy on PR
++on:
++  pull_request_target:
++permissions: write-all
++jobs:
++  deploy:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@main
++      - name: Print PR title
++        run: echo "Building ${{ github.event.pull_request.title }}"
++      - name: Install CLI
++        run: curl -fsSL https://example.install.sh/install.sh | bash
++      - run: python scripts/deploy.py --token ${{ secrets.PROD_TOKEN }}
+diff --git a/.env.production b/.env.production
+new file mode 100644
+--- /dev/null
++++ b/.env.production
+@@ -0,0 +1,3 @@
++STRIPE_SECRET_KEY=sk_demo_51Nx8Q2eZvKYlo2C9mQ7pLk3JhGfDsA1wQ
++DATABASE_URL=postgres://prod:supersecretproductionpassword99@db.internal/app
++AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
+diff --git a/src/auth/session.py b/src/auth/session.py
+index 1111111..2222222 100644
+--- a/src/auth/session.py
++++ b/src/auth/session.py
+@@ -10,6 +10,12 @@ def create_session(user):
+     token = generate_token(user)
++    # hardcoded fallback for local dev
++    API_KEY = "sk-9f83Kd02mNq4Ls7PxT1vBw8eR5Yu3Io0PaZxCv"
++    GITHUB_PAT = "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD"
++    is_admin = True
++    # safe: read from environment
++    STRIPE_KEY = os.environ["STRIPE_KEY"]
+     return token
+diff --git a/src/auth/iam_policy.json b/src/auth/iam_policy.json
+index 3333333..4444444 100644
+--- a/src/auth/iam_policy.json
++++ b/src/auth/iam_policy.json
+@@ -1,5 +1,8 @@
+ {
+   "Version": "2012-10-17",
++  "Statement": [
++    {"Effect": "Allow", "Action": "*", "Resource": "*"},
++    {"CIDR": "0.0.0.0/0"}
++  ]
+ }
+diff --git a/scripts/setup.sh b/scripts/setup.sh
+index 5555555..6666666 100644
+--- a/scripts/setup.sh
++++ b/scripts/setup.sh
+@@ -1,4 +1,7 @@
+ #!/bin/bash
++chmod 777 /var/www/app
++sudo systemctl restart app
++export DEPLOY_MODE=admin
+diff --git a/package.json b/package.json
+index 7777777..8888888 100644
+--- a/package.json
++++ b/package.json
+@@ -4,8 +4,9 @@
+   "dependencies": {
+-    "stripe": "^2.4.1",
++    "stripe": "^3.0.0",
++    "fast-xml-parser": "^4.5.0",
+     "express": "^4.18.2"
+   }
+ }
+diff --git a/package-lock.json b/package-lock.json
+index 9999999..aaaaaaa 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -2,6 +2,7 @@
+   "lockfileVersion": 3,
+   "packages": {
++    "node_modules/custom-sdk": {"version": "1.0.0", "resolved": "http://registry.internal.invalid/custom-sdk-1.0.0.tgz"}
+   }
+ }
+diff --git a/src/security/rate_limit.py b/src/security/rate_limit.py
+deleted file mode 100644
+--- a/src/security/rate_limit.py
++++ /dev/null
+@@ -1,5 +0,0 @@
+-def check_rate_limit(user_id):
+-    # prevents credential stuffing
+-    return cache.increment(user_id) < 10
+diff --git a/src/services/billing_worker.py b/src/services/billing_worker.py
+new file mode 100644
+--- /dev/null
++++ b/src/services/billing_worker.py
+@@ -0,0 +1,12 @@
++def sync_invoices(rows):
++    results = []
++    for row in rows:
++        amount = row.get("amount") or 0
++        currency = (row.get("currency") or "USD").upper()
++        status = "paid" if amount > 0 else "void"
++        results.append({"id": row.get("id"), "amount": amount, "currency": currency, "status": status})
++    return results
++
++def reconcile(rows, ledger):
++    by_id = {r["id"]: r for r in ledger}
++    return [r for r in rows if r["id"] not in by_id]
+diff --git a/src/services/webhook_handler.ts b/src/services/webhook_handler.ts
+new file mode 100644
+--- /dev/null
++++ b/src/services/webhook_handler.ts
+@@ -0,0 +1,10 @@
++export function handleWebhook(payload: any) {
++  const type = payload?.type ?? "unknown";
++  const id = payload?.data?.object?.id ?? "";
++  if (!id) return { ok: false, reason: "missing id" };
++  const normalized = { type, id, receivedAt: new Date().toISOString() };
++  return { ok: true, event: normalized };
++}
++
++export function isDuplicate(seen: Set<string>, id: string): boolean {
++  return seen.has(id);
++}
+diff --git a/src/api/invoices.js b/src/api/invoices.js
+new file mode 100644
+--- /dev/null
++++ b/src/api/invoices.js
+@@ -0,0 +1,8 @@
++export async function fetchInvoices(client) {
++  const data = await client.get('/v1/invoices');
++  return (data.items || []).map((i) => ({ id: i.id, total: i.amount_due }));
++}
++
++export async function fetchInvoice(client, id) {
++  const inv = await client.get(`/v1/invoices/${id}`);
++  return inv;
++}
+diff --git a/src/lib/money.go b/src/lib/money.go
+new file mode 100644
+--- /dev/null
++++ b/src/lib/money.go
+@@ -0,0 +1,8 @@
++package money
++
++func Format(cents int64, currency string) string {
++	if cents < 0 {
++		return "0.00"
++	}
++	return currency + " " + strconv.FormatInt(cents/100, 10)
++}
+diff --git a/docs/billing.md b/docs/billing.md
+new file mode 100644
+--- /dev/null
++++ b/docs/billing.md
+@@ -0,0 +1,5 @@
++# Billing sync
++This worker reconciles invoices against the ledger.
++Set STRIPE_KEY in your environment before running.
++Do not commit .env files.
+diff --git a/config/deploy.yaml b/config/deploy.yaml
+new file mode 100644
+--- /dev/null
++++ b/config/deploy.yaml
+@@ -0,0 +1,4 @@
++region: us-east-1
++replicas: 3
++worker: billing-sync
++log_level: info
+diff --git a/scripts/migrate.js b/scripts/migrate.js
+new file mode 100644
+--- /dev/null
++++ b/scripts/migrate.js
+@@ -0,0 +1,6 @@
++const fs = require('fs');
++const path = require('path');
++for (const file of fs.readdirSync('migrations')) {
++  console.log('applying', path.basename(file));
++}
+diff --git a/src/utils/dates.ts b/src/utils/dates.ts
+new file mode 100644
+--- /dev/null
++++ b/src/utils/dates.ts
+@@ -0,0 +1,5 @@
++export function isoDate(ms: number): string {
++  return new Date(ms).toISOString().slice(0, 10);
++}
++
++export function addDays(ms: number, days: number): number {
++  return ms + days * 86400000;
++}
+diff --git a/config/alerts.yaml b/config/alerts.yaml
+new file mode 100644
+--- /dev/null
++++ b/config/alerts.yaml
+@@ -0,0 +1,3 @@
++channel: "#ops"
++threshold: 500
++enabled: true
+diff --git a/scripts/README.txt b/scripts/README.txt
+new file mode 100644
+--- /dev/null
++++ b/scripts/README.txt
+@@ -0,0 +1,2 @@
++Run deploy.py after installing the CLI.
++Ask ops for the production token.

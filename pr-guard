@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""pr-guard — checklist-based PR diff risk scanner.
+
+Six concrete checks:
+  1. SECRET_LEAK       Added API keys, tokens, private keys, .env files
+  2. PERMISSION_CREEP  Privilege / scope expansion in code and workflows
+  3. DEPENDENCY_JUMP   New deps, major version bumps, unsafe registries
+  4. CI_WORKFLOW_RISK  pull_request_target, script injection, unpinned actions
+  5. BLAST_RADIUS      Oversized multi-file diffs, critical-path deletions
+  6. MISSING_TESTS     Source changes with no test changes
+
+Zero third-party dependencies. Reads a unified diff from a file, stdin, or
+GitHub PRs via the public REST API.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+CHECKS = [
+    ("SECRET_LEAK", "Added credentials, tokens, private keys, or .env files"),
+    ("PERMISSION_CREEP", "Expanded permissions, scopes, or wildcard access"),
+    ("DEPENDENCY_JUMP", "New dependencies, major version jumps, unsafe registries"),
+    ("CI_WORKFLOW_RISK", "Risky workflow triggers, script injection, unpinned actions"),
+    ("BLAST_RADIUS", "Oversized multi-file diff or critical-path deletion"),
+    ("MISSING_TESTS", "Source changed without any test updates"),
+]
+
+SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+# --- High-confidence secret patterns (value captured for redaction) ---------
+SECRET_PATTERNS = [
+    ("AWS access key", re.compile(r"\b(AKIA[0-9A-Z]{16})\b")),
+    ("GitHub token", re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{30,})\b")),
+    ("OpenAI/Anthropic-style key", re.compile(r"\b(sk-[A-Za-z0-9_-]{24,})\b")),
+    ("Stripe-style key", re.compile(r"\b(sk_(?:live|demo)_[A-Za-z0-9]{20,})\b")),
+    ("Slack token", re.compile(r"\b(xox[baprs]-[A-Za-z0-9-]{20,})\b")),
+    ("Private key header", re.compile(r"(-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----)")),
+    ("Credential in connection URI", re.compile(
+        r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:/\s]+:([^@\s/]{8,})@")),
+    ("Generic hardcoded credential", re.compile(
+        r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|"
+        r"client[_-]?secret|db[_-]?password|database[_-]?password|password)\b"
+        r"\s*[:=]\s*['\"]?([A-Za-z0-9_\-./+=]{16,})['\"]?"
+    )),
+]
+
+CREDENTIAL_PLACEHOLDERS = re.compile(
+    r"(\$\{|\$[A-Za-z_]|os\.environ|process\.env|getenv|from_env|"
+    r"REDACTED|PLACEHOLDER|YOUR_|xxx|dummy|example|changeme|test_secret|"
+    r"<[^>]+>|\{\{)", re.I
+)
+
+ENV_FILE = re.compile(r"(^|/)\.env(?:\.[A-Za-z0-9_-]+)?$")
+
+SOURCE_EXT = (".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".rb", ".cs", ".php", ".kt", ".c", ".cpp")
+SOURCE_DIR = ("src/", "app/", "lib/", "pkg/", "internal/", "server/", "api/", "services/")
+TEST_MARKERS = ("/tests/", "/test/", "__tests__/", "test_", "_test.", ".test.", ".spec.", "_spec.", "conftest.py", "spec/")
+CRITICAL_PATHS = ("auth", "middleware", "security", "migrations", ".github/workflows", "infra", "terraform", "policy", "permissions")
+LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "poetry.lock", "composer.lock", "Gemfile.lock")
+DEP_FILES = ("package.json", "requirements.txt", "pyproject.toml", "Cargo.toml", "go.mod", "Gemfile", "pom.xml", "setup.cfg")
+MAJOR_BUMP = re.compile(r"(\d+)\.\d+\.\d+")
+SEMVER = re.compile(r"[\"'\s:=^~><]*(\d+)\.(\d+)\.(\d+)")
+
+
+@dataclass
+class HunkLine:
+    lineno: int
+    text: str
+
+
+@dataclass
+class FileDiff:
+    path: str
+    old_path: str
+    added: list[HunkLine] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+    is_delete: bool = False
+    is_new: bool = False
+    binary: bool = False
+
+    @property
+    def churn(self) -> int:
+        return len(self.added) + len(self.removed)
+
+
+@dataclass
+class Finding:
+    rule: str
+    severity: str
+    file: str
+    line: int | None
+    evidence: str
+    recommendation: str
+
+
+def redact(text: str) -> str:
+    """Remove secret values before a finding can reach a PR comment or log."""
+    out = text.strip()
+    for _, pat in SECRET_PATTERNS:
+        out = pat.sub(lambda m: m.group(0).replace(m.group(1), "[REDACTED]"), out)
+    # Also redact quoted generic credential values
+    out = re.sub(
+        r"(?i)((?:api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?)([A-Za-z0-9_\-./+=]{16,})",
+        r"\1[REDACTED]", out,
+    )
+    return out[:220]
+
+
+def parse_diff(text: str) -> list[FileDiff]:
+    files: list[FileDiff] = []
+    cur: FileDiff | None = None
+    new_lineno = 0
+    for raw in text.splitlines():
+        if raw.startswith("diff --git "):
+            m = re.match(r"diff --git a/(.+?) b/(.+)$", raw)
+            cur = FileDiff(path=m.group(2) if m else raw[11:],
+                           old_path=m.group(1) if m else "")
+            files.append(cur)
+            new_lineno = 0
+            continue
+        if cur is None:
+            continue
+        if raw.startswith("new file mode"):
+            cur.is_new = True
+        elif raw.startswith("deleted file mode"):
+            cur.is_delete = True
+        elif raw.startswith("rename from "):
+            cur.old_path = raw[12:]
+        elif raw.startswith("Binary files ") or raw.startswith("GIT binary patch"):
+            cur.binary = True
+        elif raw.startswith("@@ "):
+            m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
+            new_lineno = int(m.group(1)) if m else 0
+        elif raw.startswith(" "):
+            new_lineno += 1  # context line advances the new-file line counter
+        elif raw.startswith("+") and not raw.startswith("+++"):
+            cur.added.append(HunkLine(new_lineno, raw[1:]))
+            new_lineno += 1
+        elif raw.startswith("-") and not raw.startswith("---"):
+            cur.removed.append(raw[1:])
+    return files
+
+
+def _in_dep_file(path: str) -> bool:
+    return path.endswith(DEP_FILES) or path.endswith(LOCKFILES) or path.endswith(".lock")
+
+
+def check_secret_leak(files: list[FileDiff]) -> list[Finding]:
+    out: list[Finding] = []
+    for f in files:
+        if ENV_FILE.search(f.path) and (f.is_new or any("=" in a.text for a in f.added)):
+            out.append(Finding("SECRET_LEAK", "high", f.path, f.added[0].lineno if f.added else None,
+                               f"New/modified env file '{f.path}'",
+                               "Keep .env out of version control; commit .env.example with blank values and rotate any real keys."))
+        for line in f.added:
+            if CREDENTIAL_PLACEHOLDERS.search(line.text):
+                continue
+            for name, pat in SECRET_PATTERNS:
+                m = pat.search(line.text)
+                if m:
+                    out.append(Finding("SECRET_LEAK", "critical", f.path, line.lineno,
+                                       f"{name}: {redact(line.text)}",
+                                       "Remove the credential, rotate it immediately, and inject it via secrets manager / environment variables."))
+                    break
+    return out
+
+
+def check_permission_creep(files: list[FileDiff]) -> list[Finding]:
+    patterns = [
+        (re.compile(r"permissions\s*:\s*write-all|write-all\s*$"), "write-all workflow permission"),
+        (re.compile(r"(?i)^\s*(?:contents|pull-requests|id-token|packages|actions|security-events)\s*:\s*write\b"), "broad GITHUB_TOKEN write scope"),
+        (re.compile(r"(?i)\bAction\s*:\s*[\"']?\*[\"']?|\bResource\s*:\s*[\"']?\*[\"']?"), "wildcard IAM policy"),
+        (re.compile(r"(?i)\b(?:0\.0\.0\.0/0|chmod\s+777|sudo\s+|--dangerously-skip-permissions|dangerouslySkipPermissions)\b"), "privilege escalation / open access"),
+        (re.compile(r"(?i)\b(?:admin|superuser|is_admin|role)\s*[:=]\s*['\"]?(?:true|admin|owner)['\"]?"), "privileged role granted in code"),
+    ]
+    out: list[Finding] = []
+    for f in files:
+        for line in f.added:
+            for pat, label in patterns:
+                if pat.search(line.text):
+                    sev = "high" if "wildcard" in label or "write-all" in label or "escalation" in label else "medium"
+                    out.append(Finding("PERMISSION_CREEP", sev, f.path, line.lineno,
+                                       f"{label}: {redact(line.text)}",
+                                       "Apply least privilege: scope the permission to the minimum action and resource needed."))
+                    break
+    return out
+
+
+def check_dependency_jump(files: list[FileDiff]) -> list[Finding]:
+    out: list[Finding] = []
+    for f in files:
+        if not _in_dep_file(f.path):
+            continue
+        removed_major: dict[str, int] = {}
+        for line in f.removed:
+            if f.path.endswith(("package.json", "setup.cfg")):
+                m = re.match(r'\s*["\']?([@A-Za-z0-9_./-]+)["\']?\s*[:=]\s*["\']?[\^~]?(\d+)\.', line)
+                if m:
+                    removed_major[m.group(1)] = int(m.group(2))
+            elif f.path.endswith(("requirements.txt", "pyproject.toml", "Cargo.toml", "go.mod", "Gemfile")):
+                m = re.match(r'\s*([A-Za-z0-9_.\-]+)\s*(?:==|=|\^|>=|~=)?\s*(\d+)\.', line)
+                if m:
+                    removed_major[m.group(1)] = int(m.group(2))
+
+        for line in f.added:
+            low = line.text.lower()
+            if re.search(r"(?:https?://|git\+|file://)[^\s'\"]+\.(?:git|tgz|whl|zip)", low) or \
+               ("http://" in low and "registry" in low):
+                out.append(Finding("DEPENDENCY_JUMP", "high", f.path, line.lineno,
+                                   f"Unpinned/remote dependency source: {redact(line.text)}",
+                                   "Pin dependencies to a trusted registry and immutable version or commit SHA."))
+                continue
+            pkg = None
+            major = None
+            if f.path.endswith(("package.json", "setup.cfg")):
+                m = re.match(r'\s*["\']?([@A-Za-z0-9_./-]+)["\']?\s*[:=]\s*["\']?[\^~]?(\d+)\.(\d+)\.(\d+)', line.text)
+                if m and m.group(1) not in ("version", "private", "name"):
+                    pkg, major = m.group(1), int(m.group(2))
+            else:
+                m = re.match(r'\s*([A-Za-z0-9_.\-]+)\s*(?:==|=|\^|>=|~=)\s*(\d+)\.(\d+)\.(\d+)', line.text)
+                if m:
+                    pkg, major = m.group(1), int(m.group(2))
+            if pkg and major is not None:
+                old = removed_major.get(pkg)
+                if old is not None and major > old:
+                    out.append(Finding("DEPENDENCY_JUMP", "high", f.path, line.lineno,
+                                       f"Major version jump {pkg}: v{old} -> v{major}",
+                                       "Verify breaking changes, changelog, and lockfile integrity before merging."))
+                elif old is None and f.path.endswith(DEP_FILES):
+                    out.append(Finding("DEPENDENCY_JUMP", "medium", f.path, line.lineno,
+                                       f"New dependency {pkg}@{major}.x: {redact(line.text)}",
+                                       "Confirm the package is necessary, maintained, and license-compatible."))
+    return out
+
+
+def check_ci_workflow_risk(files: list[FileDiff]) -> list[Finding]:
+    out: list[Finding] = []
+    for f in files:
+        is_workflow = ".github/workflows/" in f.path or f.path.endswith((".yml", ".yaml")) and "workflow" in f.path
+        for line in f.added:
+            t = line.text
+            if re.search(r"\bpull_request_target\s*:", t):
+                out.append(Finding("CI_WORKFLOW_RISK", "critical", f.path, line.lineno,
+                                   "pull_request_target runs with write privileges on untrusted fork code",
+                                   "Use pull_request, or isolate fork code in a separate unprivileged job/workflow."))
+                continue
+            if re.search(r"\$\{\{\s*(?:github\.event\.(?:issue|pull_request|comment|head_ref|ref)|github\.head_ref)", t) and \
+                    (is_workflow or "run:" in t or re.search(r"run\s*:|\|\s*(?:sh|bash)\b", t)):
+                out.append(Finding("CI_WORKFLOW_RISK", "critical", f.path, line.lineno,
+                                   f"Untrusted GitHub context interpolated into shell: {redact(t)}",
+                                   "Pass untrusted input through an env: variable instead of interpolating into run:."))
+                continue
+            if re.search(r"uses\s*:\s*[^@\s]+@(?:main|master|HEAD|latest)\b", t):
+                out.append(Finding("CI_WORKFLOW_RISK", "medium", f.path, line.lineno,
+                                   f"Mutable action ref: {redact(t)}",
+                                   "Pin the action to a full commit SHA to prevent supply-chain tag overwrite."))
+                continue
+            if re.search(r"\bcurl\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b", t):
+                out.append(Finding("CI_WORKFLOW_RISK", "high", f.path, line.lineno,
+                                   f"Piping remote script to shell: {redact(t)}",
+                                   "Vendor and checksum the installer, or use a pinned official action/release."))
+    return out
+
+
+def check_blast_radius(files: list[FileDiff], max_files: int = 15, max_churn: int = 400) -> list[Finding]:
+    out: list[Finding] = []
+    total_churn = sum(f.churn for f in files)
+    if len(files) > max_files:
+        out.append(Finding("BLAST_RADIUS", "medium", "<diff>", None,
+                           f"Touches {len(files)} files (threshold {max_files})",
+                           "Split into smaller, independently reviewable PRs."))
+    if total_churn > max_churn:
+        out.append(Finding("BLAST_RADIUS", "medium", "<diff>", None,
+                           f"{total_churn} changed lines (threshold {max_churn})",
+                           "Break up large generated diffs so a human can actually review them."))
+    for f in files:
+        if f.is_delete and any(p in f.path.lower() for p in CRITICAL_PATHS):
+            out.append(Finding("BLAST_RADIUS", "high", f.path, None,
+                               f"Deletes critical-path file '{f.path}'",
+                               "Confirm intentional removal; verify no auth, security, or CI protections are lost."))
+    return out
+
+
+def check_missing_tests(files: list[FileDiff], min_source_lines: int = 20) -> list[Finding]:
+    has_tests = any(any(m in f.path for m in TEST_MARKERS) for f in files)
+    source_files = [f for f in files if f.path.endswith(SOURCE_EXT) and
+                    any(f.path.startswith(d) for d in SOURCE_DIR) and not f.is_delete]
+    added_source = sum(len(f.added) for f in source_files)
+    if source_files and not has_tests and added_source >= min_source_lines:
+        sample = ", ".join(f.path for f in source_files[:3])
+        out = [Finding("MISSING_TESTS", "medium", sample, None,
+                       f"{added_source} added source lines across {len(source_files)} file(s), 0 test files touched",
+                       "Add or update unit/integration tests covering the new behavior before merge.")]
+        return out
+    return []
+
+
+def scan(diff_text: str, options: dict | None = None) -> dict:
+    options = options or {}
+    files = parse_diff(diff_text)
+    findings: list[Finding] = []
+    findings += check_secret_leak(files)
+    findings += check_permission_creep(files)
+    findings += check_dependency_jump(files)
+    findings += check_ci_workflow_risk(files)
+    findings += check_blast_radius(files, options.get("max_files", 15), options.get("max_churn", 400))
+    findings += check_missing_tests(files, options.get("min_source_lines", 20))
+    findings.sort(key=lambda x: (-SEVERITY_ORDER[x.severity], x.rule, x.file or ""))
+    hit_rules = {f.rule for f in findings}
+    return {
+        "version": VERSION,
+        "scanned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "files_scanned": len(files),
+        "checks": [{"rule": r, "description": d, "status": "FAIL" if r in hit_rules else "PASS"} for r, d in CHECKS],
+        "findings": [asdict(f) for f in findings],
+        "summary": {
+            "critical": sum(1 for f in findings if f.severity == "critical"),
+            "high": sum(1 for f in findings if f.severity == "high"),
+            "medium": sum(1 for f in findings if f.severity == "medium"),
+            "total": len(findings),
+        },
+    }
+
+
+def to_markdown(report: dict, title: str = "pr-guard report") -> str:
+    s = report["summary"]
+    lines = [
+        f"## {title}",
+        "",
+        f"Scanned **{report['files_scanned']} file(s)** · "
+        f"**{s['critical']} critical**, **{s['high']} high**, **{s['medium']} medium** ({s['total']} total)",
+        "",
+        "| # | Check | Result |",
+        "|---|-------|--------|",
+    ]
+    for c in report["checks"]:
+        lines.append(f"| {c['status']} | `{c['rule']}` | {c['description']} |")
+    lines.append("")
+    if not report["findings"]:
+        lines += ["All six checks passed. No action needed.", ""]
+        return "\n".join(lines)
+    lines += ["### Findings", ""]
+    for i, f in enumerate(report["findings"], 1):
+        loc = f"{f['file']}:{f['line']}" if f["line"] else f["file"]
+        lines.append(f"{i}. **[{f['severity'].upper()}] `{f['rule']}`** — `{loc}`")
+        lines.append(f"   - Evidence: `{f['evidence']}`")
+        lines.append(f"   - Fix: {f['recommendation']}")
+    lines += ["", "---", "_Checked by [pr-guard](https://github.com/pr-guard/pr-guard) — agent-written PRs need human-grade review._", ""]
+    return "\n".join(lines)
+
+
+def github_get(url: str, token: str | None = None, accept: str = "application/vnd.github+json") -> tuple[bytes, str]:
+    headers = {"User-Agent": "pr-guard/0.1", "Accept": accept}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return resp.read(), resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"GitHub API {e.code} for {url}: {e.read().decode('utf-8', 'replace')[:300]}") from e
+
+
+def audit_repo(repo: str, prs: int, token: str | None) -> str:
+    token = token or os.environ.get("GITHUB_TOKEN")
+    encoded = urllib.parse.quote(repo, safe="/")
+    data, _ = github_get(f"https://api.github.com/repos/{encoded}/pulls?state=closed&sort=updated&direction=desc&per_page=100", token)
+    merged = [p for p in json.loads(data) if p.get("merged_at")][:prs]
+    if not merged:
+        raise RuntimeError(f"No merged PRs found for {repo}")
+    aggregated: dict[str, int] = {r: 0 for r, _ in CHECKS}
+    examples: list[tuple[str, int, dict]] = []
+    scanned = 0
+    for p in merged:
+        num = p["number"]
+        try:
+            diff_bytes, ctype = github_get(f"https://api.github.com/repos/{encoded}/pulls/{num}", token,
+                                           accept="application/vnd.github.v3.diff")
+        except RuntimeError:
+            continue
+        rep = scan(diff_bytes.decode("utf-8", "replace"))
+        scanned += 1
+        for f in rep["findings"]:
+            aggregated[f["rule"]] = aggregated.get(f["rule"], 0) + 1
+            examples.append((num, p["html_url"], f))
+    lines = [
+        f"# PR Risk Audit — {repo}",
+        "",
+        f"**Scope:** last {scanned} merged PRs · **Date:** {datetime.now(timezone.utc).date()}",
+        "",
+        "| Check | Findings |",
+        "|-------|----------|",
+    ]
+    for rule, _ in CHECKS:
+        lines.append(f"| `{rule}` | {aggregated.get(rule, 0)} |")
+    lines += ["", "## Top findings", ""]
+    for num, url, f in sorted(examples, key=lambda x: -SEVERITY_ORDER[x[2]["severity"]])[:15]:
+        loc = f"{f['file']}:{f['line']}" if f["line"] else f["file"]
+        lines.append(f"- **[{f['severity'].upper()}] `{f['rule']}`** in [PR #{num}]({url}) — `{loc}`")
+        lines.append(f"  - {f['evidence']}")
+        lines.append(f"  - Fix: {f['recommendation']}")
+    if not examples:
+        lines.append("No findings in the sampled PRs.")
+    lines += ["", "---", "_Prepared with pr-guard. Want this on every PR automatically? Reply and I'll set it up._", ""]
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="pr-guard", description="Checklist-based PR diff risk scanner")
+    sub = p.add_subparsers(dest="cmd")
+    scan_p = sub.add_parser("scan", help="Scan a unified diff")
+    scan_p.add_argument("diff", nargs="?", default="-", help="Diff file, or '-' for stdin")
+    scan_p.add_argument("--format", choices=["md", "json"], default="md")
+    scan_p.add_argument("--fail-on", choices=["critical", "high", "medium", "low", "never"], default="never")
+    scan_p.add_argument("--json-out", help="Also write the JSON report to this path")
+    scan_p.add_argument("--max-files", type=int, default=15)
+    scan_p.add_argument("--max-churn", type=int, default=400)
+    demo_p = sub.add_parser("demo", help="Scan the bundled risky-PR fixture")
+    demo_p.add_argument("--format", choices=["md", "json"], default="md")
+    audit_p = sub.add_parser("audit", help="Audit the last N merged PRs of a public GitHub repo")
+    audit_p.add_argument("--repo", required=True, help="owner/repo")
+    audit_p.add_argument("--prs", type=int, default=20)
+    audit_p.add_argument("--out", help="Write Markdown report to this file")
+    sub.add_parser("checks", help="List the 6 checks")
+    sub.add_parser("version", help="Print version")
+    args = p.parse_args(argv)
+
+    if args.cmd == "version" or args.cmd is None:
+        print(VERSION)
+        return 0
+    if args.cmd == "checks":
+        for i, (rule, desc) in enumerate(CHECKS, 1):
+            print(f"{i}. {rule:<18} {desc}")
+        return 0
+    if args.cmd == "demo":
+        fixture = Path(__file__).parent / "fixtures" / "risky-pr.diff"
+        rep = scan(fixture.read_text())
+        print(json.dumps(rep, indent=2) if args.format == "json" else to_markdown(rep, "pr-guard demo — risky PR fixture"))
+        return 0
+    if args.cmd == "audit":
+        try:
+            md = audit_repo(args.repo, args.prs, os.environ.get("GITHUB_TOKEN"))
+        except Exception as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        if args.out:
+            Path(args.out).write_text(md)
+            print(f"Wrote {args.out}")
+        else:
+            print(md)
+        return 0
+    if args.cmd == "scan":
+        text = sys.stdin.read() if args.diff == "-" else Path(args.diff).read_text()
+        rep = scan(text, {"max_files": args.max_files, "max_churn": args.max_churn})
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(rep, indent=2))
+        print(json.dumps(rep, indent=2) if args.format == "json" else to_markdown(rep))
+        if args.fail_on != "never":
+            threshold = SEVERITY_ORDER[args.fail_on]
+            if any(SEVERITY_ORDER[f["severity"]] >= threshold for f in rep["findings"]):
+                return 2
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

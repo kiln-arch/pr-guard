@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.env
+.env.*
+data/state.json
+data/leads.csv
+data/leads.json
+data/audits/
+data/writeup-stats.json
+data/outreach/
+uploads/
+*.creds

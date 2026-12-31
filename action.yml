@@ -1,0 +1,83 @@
+name: 'pr-guard'
+description: 'Checklist-based PR diff scanner for agent-written code: secrets, permission creep, dependency jumps, CI risks, blast radius, missing tests.'
+author: 'pr-guard'
+branding:
+  icon: 'shield'
+  color: 'red'
+inputs:
+  diff-path:
+    description: 'Path to a unified diff file. Defaults to generating one from base/head refs via git.'
+    required: false
+    default: ''
+  base-ref:
+    description: 'Base git ref used when diff-path is empty.'
+    required: false
+    default: 'HEAD~1'
+  head-ref:
+    description: 'Head git ref used when diff-path is empty.'
+    required: false
+    default: 'HEAD'
+  fail-on:
+    description: 'Fail the step at this severity: critical, high, medium, low, or never.'
+    required: false
+    default: 'high'
+  post-comment:
+    description: 'Post the report as a PR comment (requires pull-requests: write).'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'Token used to post the PR comment.'
+    required: false
+    default: ${{ github.token }}
+outputs:
+  findings:
+    description: 'Total number of findings.'
+    value: ${{ steps.scan.outputs.findings }}
+  report:
+    description: 'Markdown report path.'
+    value: ${{ steps.scan.outputs.report }}
+runs:
+  using: 'composite'
+  steps:
+    - name: Generate diff if not supplied
+      if: inputs.diff-path == ''
+      shell: bash
+      run: |
+        git diff "${{ inputs.base-ref }}" "${{ inputs.head-ref }}" > "$RUNNER_TEMP/pr.diff"
+    - name: Run pr-guard
+      id: scan
+      shell: bash
+      env:
+        DIFF_PATH: ${{ inputs.diff-path || format('{0}/pr.diff', runner.temp) }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set +e
+        python3 "${{ github.action_path }}/pr-guard" scan "$DIFF_PATH" \
+          --format md --fail-on "$FAIL_ON" > "$RUNNER_TEMP/pr-guard-report.md"
+        CODE=$?
+        python3 "${{ github.action_path }}/pr-guard" scan "$DIFF_PATH" \
+          --format json --json-out "$RUNNER_TEMP/pr-guard.json" > /dev/null
+        FINDINGS=$(python3 -c "import json;print(json.load(open('$RUNNER_TEMP/pr-guard.json'))['summary']['total'])")
+        echo "findings=$FINDINGS" >> "$GITHUB_OUTPUT"
+        echo "report=$RUNNER_TEMP/pr-guard-report.md" >> "$GITHUB_OUTPUT"
+        cat "$RUNNER_TEMP/pr-guard-report.md" >> "$GITHUB_STEP_SUMMARY"
+        if [ "$CODE" -eq 2 ]; then
+          echo "::error::pr-guard found risks at or above '$FAIL_ON'"
+        elif [ "$CODE" -ne 0 ]; then
+          echo "::error::pr-guard failed to run (exit $CODE)"
+        fi
+        echo "GUARD_EXIT=$CODE" >> "$GITHUB_ENV"
+    - name: Post PR comment
+      if: inputs.post-comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPORT_PATH: ${{ steps.scan.outputs.report }}
+      run: |
+        gh pr comment "$PR_NUMBER" --body-file "$REPORT_PATH" || echo "::warning::Could not post PR comment (fork PRs have read-only tokens)"
+    - name: Enforce threshold
+      shell: bash
+      run: |
+        if [ "$GUARD_EXIT" -eq 2 ]; then exit 1; fi
+        if [ "$GUARD_EXIT" -ne 0 ]; then exit "$GUARD_EXIT"; fi
